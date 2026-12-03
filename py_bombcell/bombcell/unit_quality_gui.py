@@ -451,6 +451,18 @@ class InteractiveUnitQualityGUI:
         self.unit_types = unit_types
         self.save_path = save_path
         self.auto_advance = auto_advance
+
+        # Whether bombcell splits non-somatic units into good and MUA. This drives both
+        # the labels used everywhere below and the manual classification buttons offered.
+        self.split_nonsomatic = bool(self.param.get('splitGoodAndMua_NonSomatic', False))
+        self.class_names = {
+            -1: "Unclassified",
+            0: "Noise",
+            1: "Good",
+            2: "MUA",
+            3: "Non-somatic good" if self.split_nonsomatic else "Non-somatic",
+            4: "Non-somatic MUA",
+        }
         
         # Determine layout mode
         self.layout_mode = self._determine_layout(layout)
@@ -570,9 +582,18 @@ class InteractiveUnitQualityGUI:
             if hasattr(self.quality_metrics, 'iloc'):
                 self.quality_metrics = self.quality_metrics.reset_index(drop=True)
 
+        # Convert inf to nan once here rather than on every redraw of the histogram panel
+        from bombcell.helper_functions import clean_inf_values
+        self.quality_metrics = clean_inf_values(self.quality_metrics)
+
         self.n_units = len(self.unique_units)
         print(f"Total units: {self.n_units}")
         self.current_unit_idx = 0
+
+        # Index spikes by cluster once, so per-unit lookups are slices instead of
+        # comparisons over every spike in the recording
+        self._build_spike_index()
+        self._unit_location_cache = None
 
         # Initialize manual classifications (separate from bombcell unit_types)
         self._initialize_manual_classifications()
@@ -585,7 +606,7 @@ class InteractiveUnitQualityGUI:
         """Initialize manual classification system - separate from bombcell classifications"""
         # Store original bombcell unit_types separately
         self.bombcell_unit_types = self.unit_types.copy() if self.unit_types is not None else None
-        
+
         # Initialize manual classifications as a separate array
         self.manual_unit_types = self._load_manual_classifications()
         
@@ -605,6 +626,22 @@ class InteractiveUnitQualityGUI:
         else:
             print("👆 Auto-advance disabled: use navigation buttons to move between units")
     
+    def _build_spike_index(self):
+        """Sort spikes by cluster so each unit's spikes are one contiguous block.
+
+        A stable sort keeps each unit's spikes in their original order, so indexing with
+        the result gives exactly what the boolean mask `spike_clusters == unit_id` gives.
+        """
+        clusters = np.asarray(self.ephys_data['spike_clusters']).ravel()
+        self._spike_order = np.argsort(clusters, kind='stable')
+        self._sorted_spike_clusters = clusters[self._spike_order]
+
+    def _unit_spike_indices(self, unit_id):
+        """Indices (in original spike order) of all spikes belonging to unit_id."""
+        lo = np.searchsorted(self._sorted_spike_clusters, unit_id, side='left')
+        hi = np.searchsorted(self._sorted_spike_clusters, unit_id, side='right')
+        return self._spike_order[lo:hi]
+
     def export_manual_classifications(self, export_path=None):
         """
         Export manual classifications for parameter optimization
@@ -632,7 +669,7 @@ class InteractiveUnitQualityGUI:
             os.makedirs(export_path, exist_ok=True)
             
             # Get classification counts for manual classifications
-            class_names = {-1: "Unclassified", 0: "Noise", 1: "Good", 2: "MUA", 3: "Non-somatic"}
+            class_names = self.class_names
             manual_counts = {}
             for class_id, class_name in class_names.items():
                 manual_counts[class_name] = np.sum(self.manual_unit_types == class_id)
@@ -694,7 +731,7 @@ class InteractiveUnitQualityGUI:
             print("⚠️  No BombCell classifications available for comparison")
             return None
         
-        class_names = {-1: "Unclassified", 0: "Noise", 1: "Good", 2: "MUA", 3: "Non-somatic"}
+        class_names = self.class_names
         
         # Count agreements and disagreements
         manual_classified = self.manual_unit_types != -1
@@ -762,6 +799,7 @@ class InteractiveUnitQualityGUI:
             max=self.n_units-1,
             step=1,
             description='Unit:',
+            continuous_update=False,  # redraw on release, not for every unit dragged past
             style={'description_width': 'initial'},
             layout=widgets.Layout(width='500px')
         )
@@ -812,11 +850,25 @@ class InteractiveUnitQualityGUI:
             button_style='warning',
             layout=widgets.Layout(width='150px', height='35px')  # Match ◀mua + mua▶ = 75+75
         )
-        self.classify_nonsomatic_btn = widgets.Button(
-            description='mark as non-somatic', 
-            button_style='primary',
-            layout=widgets.Layout(width='300px', height='35px')  # Match ◀non-somatic + non-somatic▶ = 150+150
-        )
+        if self.split_nonsomatic:
+            # Two buttons sharing the width of the non-somatic navigation pair (150+150)
+            self.classify_nonsomatic_btn = widgets.Button(
+                description='mark as non-somatic good',
+                button_style='primary',
+                layout=widgets.Layout(width='150px', height='35px')
+            )
+            self.classify_nonsomatic_mua_btn = widgets.Button(
+                description='mark as non-somatic MUA',
+                button_style='primary',
+                layout=widgets.Layout(width='150px', height='35px')
+            )
+        else:
+            self.classify_nonsomatic_btn = widgets.Button(
+                description='mark as non-somatic', 
+                button_style='primary',
+                layout=widgets.Layout(width='300px', height='35px')  # Match ◀non-somatic + non-somatic▶ = 150+150
+            )
+            self.classify_nonsomatic_mua_btn = None
         self.classify_noise_btn = widgets.Button(
             description='mark as noise', 
             button_style='danger',
@@ -851,6 +903,8 @@ class InteractiveUnitQualityGUI:
         self.classify_good_btn.on_click(lambda b: self.classify_unit(1))
         self.classify_mua_btn.on_click(lambda b: self.classify_unit(2))
         self.classify_nonsomatic_btn.on_click(lambda b: self.classify_unit(3))
+        if self.classify_nonsomatic_mua_btn is not None:
+            self.classify_nonsomatic_mua_btn.on_click(lambda b: self.classify_unit(4))
         self.classify_noise_btn.on_click(lambda b: self.classify_unit(0))
         self.goto_next_unclassified_btn.on_click(self.goto_next_unclassified)
         
@@ -894,12 +948,14 @@ class InteractiveUnitQualityGUI:
             widgets.HBox([self.goto_next_unclassified_btn], layout=widgets.Layout(justify_content='center'))
         ])
         
+        classify_buttons = [self.classify_good_btn, self.classify_mua_btn, self.classify_nonsomatic_btn]
+        if self.classify_nonsomatic_mua_btn is not None:
+            classify_buttons.append(self.classify_nonsomatic_mua_btn)
+        classify_buttons.append(self.classify_noise_btn)
+        
         classify_right_section = widgets.VBox([
             widgets.HTML("<b>manual classification (optional):</b>", layout=widgets.Layout(text_align='center')),  # Text above buttons
-            widgets.HBox([
-                self.classify_good_btn, self.classify_mua_btn, 
-                self.classify_nonsomatic_btn, self.classify_noise_btn
-            ], layout=widgets.Layout(justify_content='center'))
+            widgets.HBox(classify_buttons, layout=widgets.Layout(justify_content='center'))
         ])
         
         # Combined classification controls - match nav_controls structure exactly
@@ -1049,7 +1105,8 @@ class InteractiveUnitQualityGUI:
         Parameters:
         -----------
         classification : int
-            0 = Noise, 1 = Good, 2 = MUA, 3 = Non-somatic
+            0 = Noise, 1 = Good, 2 = MUA, 3 = Non-somatic (non-somatic good if
+            param['splitGoodAndMua_NonSomatic']), 4 = Non-somatic MUA
         """
         # Update manual classification
         old_manual_class = self.manual_unit_types[self.current_unit_idx]
@@ -1059,7 +1116,7 @@ class InteractiveUnitQualityGUI:
         self.unit_types[self.current_unit_idx] = classification
         
         # Map classification numbers to names for user feedback
-        class_names = {-1: 'Unclassified', 0: 'Noise', 1: 'Good', 2: 'MUA', 3: 'Non-somatic'}
+        class_names = self.class_names
         unit_id = self.unique_units[self.current_unit_idx]
         
         # Show both manual and bombcell classifications for comparison
@@ -1125,7 +1182,7 @@ class InteractiveUnitQualityGUI:
         progress = n_classified / self.n_units * 100
         
         # Count by category
-        class_names = {0: "Noise", 1: "Good", 2: "MUA", 3: "Non-somatic"}
+        class_names = {k: v for k, v in self.class_names.items() if k != -1}
         counts = {}
         for class_id, class_name in class_names.items():
             counts[class_name] = np.sum(self.manual_unit_types == class_id)
@@ -1235,7 +1292,7 @@ class InteractiveUnitQualityGUI:
         unit_id = self.unique_units[unit_idx]
         
         # Get spike times for this unit
-        spike_mask = self.ephys_data['spike_clusters'] == unit_id
+        spike_mask = self._unit_spike_indices(unit_id)
         spike_times = self.ephys_data['spike_times'][spike_mask]
         
         # Get template waveform - index by unit_id since template_waveforms is indexed by unit ID
@@ -1307,7 +1364,7 @@ class InteractiveUnitQualityGUI:
             return
             
         # Get manual and bombcell classifications
-        type_map = {-1: "Unclassified", 0: "Noise", 1: "Good", 2: "MUA", 3: "Non-somatic", 4: "Non-somatic MUA"}
+        type_map = self.class_names
         
         manual_type = self.manual_unit_types[self.current_unit_idx] if self.current_unit_idx < len(self.manual_unit_types) else -1
         manual_type_str = type_map.get(manual_type, "Unknown")
@@ -1325,7 +1382,8 @@ class InteractiveUnitQualityGUI:
             "Good": "green", 
             "MUA": "orange",
             "Non-somatic": "blue",
-            "Non-somatic MUA": "blue",
+            "Non-somatic good": "blue",
+            "Non-somatic MUA": "darkmagenta",
             "Unknown": "black"
         }
         title_color = title_colors.get(bombcell_type_str, "black")
@@ -2027,7 +2085,7 @@ class InteractiveUnitQualityGUI:
         if len(spike_times) > 0:
             # Get amplitudes if available
             unit_id = unit_data['unit_id']
-            spike_mask = self.ephys_data['spike_clusters'] == unit_id
+            spike_mask = self._unit_spike_indices(unit_id)
             
             # Calculate time bins for presence ratio and firing rate
             total_duration = np.max(spike_times) - np.min(spike_times)
@@ -2573,6 +2631,64 @@ class InteractiveUnitQualityGUI:
             ax.set_ylabel('Metrics', fontsize=13, fontfamily="DejaVu Sans")
             ax.tick_params(labelsize=13)
         
+    def _get_unit_location_data(self, classification_colors):
+        """Depth, firing rate and BombCell colour of every unit (cached after first call)."""
+        if self._unit_location_cache is not None:
+            return self._unit_location_cache
+
+        positions = self.ephys_data['channel_positions']
+        sorted_spike_times = np.asarray(self.ephys_data['spike_times']).ravel()[self._spike_order]
+        type_map = {
+            0: 'noise',
+            1: 'good',
+            2: 'mua',
+            3: 'non-somatic',
+            4: 'non-somatic'
+        }
+
+        all_units = []
+        all_depths = []
+        all_firing_rates = []
+        all_colors = []
+        for i, unit_id in enumerate(self.unique_units):
+            # Get max channel from all_max_channels (indexed by unit_id, not affected by filtering)
+            if unit_id >= len(self.all_max_channels):
+                continue
+            max_ch = int(self.all_max_channels[unit_id])
+            if max_ch >= len(positions):
+                continue
+            # Use Y position as depth - deeper channels have higher index, should be at bottom
+            depth = positions[max_ch, 1]
+
+            lo = np.searchsorted(self._sorted_spike_clusters, unit_id, side='left')
+            hi = np.searchsorted(self._sorted_spike_clusters, unit_id, side='right')
+            unit_spike_times = sorted_spike_times[lo:hi]
+            if len(unit_spike_times) == 0:
+                continue
+            duration = np.max(unit_spike_times) - np.min(unit_spike_times)
+            if duration <= 0:
+                continue
+            firing_rate = len(unit_spike_times) / duration
+
+            # Get BombCell classification for dot colors
+            if self.bombcell_unit_types is not None and i < len(self.bombcell_unit_types):
+                classification = type_map.get(self.bombcell_unit_types[i], 'good')
+            else:
+                classification = 'good'  # Default
+
+            all_units.append(unit_id)
+            all_depths.append(depth)
+            all_firing_rates.append(max(firing_rate, 0.01))  # Avoid log(0)
+            all_colors.append(classification_colors.get(classification, [0, 0, 0]))
+
+        self._unit_location_cache = (
+            np.array(all_units),
+            np.array(all_depths),
+            np.array(all_firing_rates),
+            np.array(all_colors, dtype=float).reshape(-1, 3),
+        )
+        return self._unit_location_cache
+
     def plot_unit_location(self, ax, unit_data):
         """Plot all units by depth vs log firing rate, colored by classification"""
         # Define classification colors
@@ -2586,66 +2702,23 @@ class InteractiveUnitQualityGUI:
         if 'channel_positions' in self.ephys_data and hasattr(self, 'all_max_channels'):
             positions = self.ephys_data['channel_positions']
 
-            # Get all unit classifications and firing rates
-            all_units = []
-            all_depths = []
-            all_firing_rates = []
-            all_colors = []
+            # Depth, firing rate and colour of every unit don't change between units,
+            # so they are computed once and reused on every redraw
+            all_units, all_depths, all_firing_rates, all_colors = self._get_unit_location_data(classification_colors)
 
-            for i, unit_id in enumerate(self.unique_units):
-                # Get max channel from all_max_channels (indexed by unit_id, not affected by filtering)
-                if unit_id < len(self.all_max_channels):
-                    max_ch = int(self.all_max_channels[unit_id])
-                    if max_ch < len(positions):
-                        # Use Y position as depth - deeper channels have higher index, should be at bottom
-                        depth = positions[max_ch, 1]  # Keep original - deeper = lower y values
-                        
-                        # Calculate firing rate for this unit
-                        unit_spike_mask = self.ephys_data['spike_clusters'] == unit_id
-                        unit_spike_times = self.ephys_data['spike_times'][unit_spike_mask]
-                        
-                        if len(unit_spike_times) > 0:
-                            duration = np.max(unit_spike_times) - np.min(unit_spike_times)
-                            if duration > 0:
-                                firing_rate = len(unit_spike_times) / duration
-                                
-                                # Get BombCell classification for dot colors
-                                if self.bombcell_unit_types is not None and i < len(self.bombcell_unit_types):
-                                    unit_type = self.bombcell_unit_types[i]
-                                    # Map numeric codes to classification names
-                                    type_map = {
-                                        0: 'noise',
-                                        1: 'good', 
-                                        2: 'mua',
-                                        3: 'non-somatic',
-                                        4: 'non-somatic'
-                                    }
-                                    classification = type_map.get(unit_type, 'good')
-                                else:
-                                    classification = 'good'  # Default
-                                
-                                all_units.append(unit_id)
-                                all_depths.append(depth)
-                                all_firing_rates.append(max(firing_rate, 0.01))  # Avoid log(0)
-                                all_colors.append(classification_colors.get(classification, [0, 0, 0]))
-            
             if len(all_units) > 0:
-                all_depths = np.array(all_depths)
-                all_firing_rates = np.array(all_firing_rates)
                 log_firing_rates = np.log10(all_firing_rates)
-                
-                # Plot all units
-                for i, (depth, log_fr, color, unit_id) in enumerate(zip(all_depths, log_firing_rates, all_colors, all_units)):
-                    is_current = unit_id == unit_data['unit_id']
-                    
-                    if is_current:
-                        # Current unit: larger with black outline
-                        ax.scatter(log_fr, depth, c=[color], s=80, edgecolors='black', 
-                                 linewidths=2, zorder=10)
-                    else:
-                        # Other units: smaller, no outline
-                        ax.scatter(log_fr, depth, c=[color], s=30, alpha=0.7, zorder=5)
-                
+
+                # Plot all units: other units in one call, current unit on top with black outline
+                is_current = all_units == unit_data['unit_id']
+                others = ~is_current
+                if np.any(others):
+                    ax.scatter(log_firing_rates[others], all_depths[others], c=all_colors[others],
+                               s=30, alpha=0.7, zorder=5)
+                for log_fr, depth, color in zip(log_firing_rates[is_current], all_depths[is_current], all_colors[is_current]):
+                    ax.scatter(log_fr, depth, c=[color], s=80, edgecolors='black',
+                             linewidths=2, zorder=10)
+
                 ax.set_xlabel('Log₁₀ firing rate (sp/s)', fontsize=13, fontfamily="DejaVu Sans")
                 ax.set_ylabel('Depth from tip of probe (μm)', fontsize=13, fontfamily="DejaVu Sans")
                 ax.tick_params(labelsize=13)
@@ -2739,7 +2812,7 @@ class InteractiveUnitQualityGUI:
         if len(spike_times) > 0:
             # Get amplitudes if available
             unit_id = unit_data['unit_id']
-            spike_mask = self.ephys_data['spike_clusters'] == unit_id
+            spike_mask = self._unit_spike_indices(unit_id)
             
             if 'template_amplitudes' in self.ephys_data:
                 amplitudes = self.ephys_data['template_amplitudes'][spike_mask]
@@ -3373,9 +3446,7 @@ class InteractiveUnitQualityGUI:
     
     def plot_histograms_panel(self, fig, unit_data):
         """Plot histogram distributions showing where current unit sits - exact copy of plot_functions.py"""
-        # Preprocessing - handle inf values using shared utility
-        from bombcell.helper_functions import clean_inf_values
-        self.quality_metrics = clean_inf_values(self.quality_metrics)
+        # inf values were already converted to nan in __init__
 
         # Define MATLAB-style color matrices - exact copy
         red_colors = np.array([

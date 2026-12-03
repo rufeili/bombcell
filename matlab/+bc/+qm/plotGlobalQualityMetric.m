@@ -60,6 +60,7 @@ if load_data
         if ~param_provided
             paramTable = parquetread(fullfile(save_path, '_bc_parameters._bc_qMetrics.parquet'));
             param = table2struct(paramTable);
+            param = bc.qm.helpers.decodeVectorParams(param); % e.g. tauR_values, saved as text
         end
         param.plotGlobal = 1;
     catch
@@ -183,10 +184,6 @@ if param.plotGlobal
             qMetric.troughToPeak2Ratio = abs(qMetric.mainTrough_size./qMetric.mainPeak_before_size);
         end
 
-        invalid_peaks = (qMetric.troughToPeak2Ratio > param.minTroughToPeak2Ratio_nonSomatic & ...
-            qMetric.mainPeak_before_width < param.minWidthFirstPeak_nonSomatic & ...
-            qMetric.mainTrough_width < param.minWidthMainTrough_nonSomatic);
-        qMetric.peak1ToPeak2Ratio(invalid_peaks) = 0;
         % Define metrics, thresholds, and plot conditions
         [metricNames, metricThresh1, metricThresh2, plotConditions, metricNames_SHORT, metricLineCols] = defineMetrics(param);
 

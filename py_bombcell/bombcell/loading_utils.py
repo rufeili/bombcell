@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -139,28 +140,111 @@ def handle_manual_curation(ephys_path, spike_templates, templates_waveforms, pc_
     return spike_clusters, templates_waveforms, pc_features_idx
 
 
+def get_ap_gain_from_imro(meta_dict, probe_type):
+    """
+    Read the AP gain of each channel out of the imro table.
+
+    NP1/3A/3B probes let the user set the AP gain per channel, so it is stored
+    in the imro table rather than in a dedicated meta field. Meta files written
+    before SpikeGLX added `imChan0apGain` have no other record of it.
+
+    Mirrors ChanGainsIM in SpikeGLX's own SGLX_readMeta.
+
+    Parameters
+    ----------
+    meta_dict : dict
+        The meta file read into a dictionary
+    probe_type : str
+        The `imDatPrb_type` (or `imProbeOpt`) value for this recording
+
+    Returns
+    -------
+    gains : ndarray or None
+        AP gain per channel, or None if the imro table is absent or its
+        format is not one this function knows how to read
+    """
+    imro = meta_dict.get("imroTbl", "").strip()
+    if imro == "":
+        return None
+
+    # imro tables are a run of parenthesised groups: a header, then one entry
+    # per channel, e.g. "(0,384)(0 0 0 500 250 1)(1 0 0 500 250 1)..."
+    groups = re.findall(r"\(([^)]*)\)", imro)
+    if len(groups) == 0:
+        return None
+
+    if probe_type == "1110":
+        # Active UHD probes carry a single gain for the whole probe, in the
+        # imro header: (type, ref, ..., apGain, lfGain)
+        header = groups[0].replace(",", " ").split()
+        if len(header) < 5:
+            return None
+        try:
+            return np.array([float(header[3])])
+        except ValueError:
+            return None
+
+    # Every other NP1-like probe: one entry per channel, laid out as
+    # (channel bank refid apGain lfGain [apFilt]). 3A tables omit apFilt.
+    gains = []
+    for entry in groups[1:]:
+        fields = entry.replace(",", " ").split()
+        if len(fields) < 5:
+            return None
+        try:
+            gains.append(float(fields[3]))
+        except ValueError:
+            return None
+
+    if len(gains) == 0:
+        return None
+    return np.array(gains)
+
+
 def get_gain_spikeglx(meta_path):
     """
     This function calculates the scaling factor to convert 16-bit analog values to microvolts.
 
     Uses the SpikeGLX formula: V = i * Vmax / Imax / gain
 
+    Vmax is read from `imAiRangeMax` in the meta file.
+
     Imax is determined with the following fallback chain:
         1. Read 'imMaxInt' from meta file (preferred)
         2. Fall back to probe-type-specific defaults:
+           - NXT probes: no fallback, 'imMaxInt' is required (see below)
            - NP1/3A/3B probes: 512 (10-bit ADC)
-           - NP2/NP2.1/NP2.4 probes: 2048 (commercial) or 8192 (pre-commercial)
+           - NP2/NP2.1/NP2.4 probes: 2048 (commercial, 12-bit ADC) or
+             8192 (pre-commercial, 14-bit ADC)
         3. Fall back to commercial Neuropixels default (512 for NP1, 2048 for NP2)
+
+    The AP gain is determined with the following fallback chain:
+        1. Read `imChan0apGain` from the meta file
+        2. Fall back to probe-type-specific sources:
+            - NXT probes: no fallback, `imChan0apGain` is required (see below)
+            - NP1/3A/3B probes: read the per-channel gain from `imroTbl`, as the
+              gain is user-configurable and cannot be assumed
+            - NP2 pre-commercial (21, 24): 80
+            - NP2 commercial (all other `2...` imDatPrb_type codes): 100
 
     For NP1/3A/3B probes:
         - Imax = imMaxInt (typically 512)
-        - Vmax = imAiRangeMax (typically 0.6V)
-        - gain = imChan0apGain (typically 500)
+        - Vmax = imAiRangeMax (typically 0.6V, i.e. 1.2 Vpp)
+        - gain = imChan0apGain, else channel 0's gain in imroTbl (typically 500)
 
-    For NP2/NP2.1/NP2.4 probes (type 21, 24):
+    For NXT probes (identified by `imDatPrb_tech`, as SpikeGLX has not published
+    `imDatPrb_type` codes for them):
+        - Imax = imMaxInt, required
+        - Vmax = imAiRangeMax (typically 0.67V for the active parts)
+        - gain = imChan0apGain, required (typically 100 for the active parts)
+        The passive NP3000 is NP1-like (10-bit, user-set gain) while the active
+        NP30xx parts are 12-bit at gain 100, so neither value is assumed.
+
+    For NP2/NP2.1/NP2.4 probes:
         - Imax = imMaxInt (typically 2048 for commercial, 8192 for pre-commercial)
-        - Vmax = imAiRangeMax (typically 0.6V)
-        - gain = 80 (fixed)
+        - Vmax = imAiRangeMax (typically 0.62V for commercial, 0.5V for
+          pre-commercial)
+        - gain = imChan0apGain (typically 100 for commercial, 80 for pre-commercial)
 
     Parameters
     ----------
@@ -222,7 +306,20 @@ def get_gain_spikeglx(meta_path):
     )
     # NP2, NP2.1, NP2.4 probes
     probeType_2 = np.array(
-        ("21", "24", "2003", "2004", "2013", "2014", "2020")
+        (
+            "21",
+            "24",
+            "2003",
+            "2004",
+            "2005",
+            "2006",
+            "2013",
+            "2014",
+            "2020",
+            "2021",
+            "2022",
+            "2300",
+        )
     )
 
     # Get Vmax from meta file (in Volts), convert to microvolts
@@ -240,20 +337,62 @@ def get_gain_spikeglx(meta_path):
         else:
             Imax = 512  # Commercial NP1 default (10-bit ADC: 2^10 / 2)
 
-        if "imChan0apGain" not in meta_dict:
-            raise Exception(
-                f"Meta file missing 'imChan0apGain' field for probe type {probeType}. "
-                "Cannot determine gain."
-            )
-        gain = float(meta_dict["imChan0apGain"])
+        if "imChan0apGain" in meta_dict:
+            gain = float(meta_dict["imChan0apGain"])
+        else:
+            # Meta files written before SpikeGLX added imChan0apGain keep the
+            # per-channel AP gain in the imro table instead.
+            imro_gains = get_ap_gain_from_imro(meta_dict, probeType)
+            if imro_gains is None:
+                raise Exception(
+                    f"Meta file missing 'imChan0apGain' field for probe type {probeType}, "
+                    "and the AP gain could not be read from 'imroTbl'. "
+                    "Cannot determine gain."
+                )
+            gain = float(imro_gains[0])
+
+            if np.unique(imro_gains).size > 1:
+                import warnings
+                warnings.warn(
+                    f"AP gain varies across channels in 'imroTbl' "
+                    f"(values: {np.unique(imro_gains)}). "
+                    f"Using channel 0's gain ({gain}) for every channel."
+                )
 
     elif np.isin(probeType, probeType_2):
         # NP2/NP2.1/NP2.4: Read Imax from meta file, fallback to 2048 (commercial default)
         if "imMaxInt" in meta_dict:
             Imax = int(meta_dict["imMaxInt"])
         else:
-            Imax = 2048  # Commercial NP2 default (14-bit ADC: 2^12 / 2)
-        gain = 80  # Fixed gain for NP2 probes
+            Imax = 2048  # Commercial NP2 default (12-bit ADC: 2^12 / 2)
+
+        # AP gain: prefer meta file's imChan0apGain. Only fall back to subtype defaults
+        # when the field is absent.
+        if "imChan0apGain" in meta_dict:
+            gain = float(meta_dict["imChan0apGain"])
+        elif probeType in ("21", "24"):
+            gain = 80.0    # Pre-commercial probes
+        else:
+            gain = 100.0   # Commercial NP2 probes
+
+    elif meta_dict.get("imDatPrb_tech") == "nxt":
+        # Neuropixels NXT. SpikeGLX does not publish imDatPrb_type codes for
+        # these yet, so they are identified by imDatPrb_tech instead. The NXT
+        # family is not electrically uniform -- the passive NP3000 is NP1-like
+        # (10-bit, user-configurable gain) while the active NP30xx probes are
+        # 12-bit with a fixed gain of 100 -- so both values are required from
+        # the meta file rather than assumed. Every NXT recording has them.
+        missing = [f for f in ("imMaxInt", "imChan0apGain") if f not in meta_dict]
+        if len(missing) > 0:
+            raise Exception(
+                f"Meta file for an NXT probe (imDatPrb_pn "
+                f"'{meta_dict.get('imDatPrb_pn', 'unknown')}') is missing "
+                f"{missing}. These cannot be assumed for NXT probes, as the "
+                "passive and active parts differ in both ADC depth and gain."
+            )
+        Imax = int(meta_dict["imMaxInt"])
+        gain = float(meta_dict["imChan0apGain"])
+
     else:
         # Unknown probe type: try to read from meta, fallback to commercial NP2 default
         if "imMaxInt" in meta_dict:
@@ -264,7 +403,7 @@ def get_gain_spikeglx(meta_path):
         if "imChan0apGain" in meta_dict:
             gain = float(meta_dict["imChan0apGain"])
         else:
-            gain = 80  # NP2 default gain
+            gain = 100.0  # NP2 default gain
 
         import warnings
         warnings.warn(
